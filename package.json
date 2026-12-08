@@ -1,6 +1,6 @@
 {
   "name": "pmdb-stremio-addon",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Stremio addon backed by PublicMetaDB: Continue Watching, Watchlist, and custom lists",
   "main": "server.js",
   "scripts": {

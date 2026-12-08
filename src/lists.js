@@ -1,4 +1,5 @@
 const pmdb = require('./pmdb');
+const derived = require('./derived');
 
 // PMDB returns every list newest-first, 100 items per page at most. Earlier
 // versions of this file only ever asked for page 1, so a list longer than 100
@@ -62,9 +63,14 @@ function getAllLists(pmdbKey) {
   return fetchAllPages((page) => pmdb.getLists(pmdbKey, { page, perPage: PER_PAGE }), 'lists');
 }
 
-// Fetches raw (unenriched) items for one of the three kinds of source PMDB
-// exposes. Shape of each item: { tmdb_id, media_type, season?, episode? }.
-async function fetchRawItems(pmdbKey, source) {
+// Fetches raw (unenriched) items for one of the kinds of source. Shape of each item:
+// { tmdb_id, media_type, season?, episode? }. `opts.tmdbKey` is only needed by the derived
+// rows (currently-watching, completed), which look up episode counts on TMDB.
+async function fetchRawItems(pmdbKey, source, opts = {}) {
+  if (source.kind === 'currently-watching' || source.kind === 'completed') {
+    return derived.getItems(pmdbKey, source.kind, opts.tmdbKey);
+  }
+
   if (source.kind === 'continue-watching') {
     return fetchAllPages((page) => pmdb.getResumePoints(pmdbKey, { page, perPage: PER_PAGE }), 'continue-watching');
   }
@@ -97,12 +103,12 @@ function sourceKey(pmdbKey, source) {
   return `${pmdbKey}:${source.kind}:${source.listId || ''}`;
 }
 
-async function getRawItems(pmdbKey, source) {
+async function getRawItems(pmdbKey, source, opts = {}) {
   const key = sourceKey(pmdbKey, source);
   const cached = rawCache.get(key);
   if (cached && cached.expires > Date.now()) return cached.promise;
 
-  const promise = fetchRawItems(pmdbKey, source).catch((e) => {
+  const promise = fetchRawItems(pmdbKey, source, opts).catch((e) => {
     rawCache.delete(key); // never cache a failure
     throw e;
   });
@@ -110,11 +116,13 @@ async function getRawItems(pmdbKey, source) {
   return promise;
 }
 
-// Parses the catalog-config `id` field ("continue-watching", "watchlist",
-// or "list:<listId>") into a { kind, listId? } source descriptor.
+// Parses the catalog-config `id` field ("continue-watching", "watchlist", "currently-watching",
+// "completed", or "list:<listId>") into a { kind, listId? } source descriptor.
 function sourceFromCatalogId(id) {
   if (id === 'continue-watching') return { kind: 'continue-watching' };
   if (id === 'watchlist') return { kind: 'watchlist' };
+  if (id === 'currently-watching') return { kind: 'currently-watching' };
+  if (id === 'completed') return { kind: 'completed' };
   if (id.startsWith('list:')) return { kind: 'list', listId: id.slice(5) };
   return null;
 }

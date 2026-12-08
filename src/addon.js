@@ -3,7 +3,7 @@ const tmdb = require('./tmdb');
 const badge = require('./badge');
 
 const ADDON_ID = 'com.publicmetadb.stremio';
-const ADDON_VERSION = '1.4.1';
+const ADDON_VERSION = '1.5.0';
 const LOGO_URL = 'https://raw.githubusercontent.com/WinterSU-V/Synchronous-PublicMetaDB/main/public/icon.png';
 
 // Every logical catalog (continue-watching / watchlist / list:xxx) becomes
@@ -43,6 +43,9 @@ async function buildManifest(config) {
     config.catalogs.map(async (c) => {
       const source = lists.sourceFromCatalogId(c.id);
       if (!source) return { catalogConfig: c, types: [] };
+      // Derived rows are built from watch history; never do that work just to build a manifest.
+      if (source.kind === 'currently-watching') return { catalogConfig: c, types: ['series'] };
+      if (source.kind === 'completed') return { catalogConfig: c, types: ['movie', 'series'] };
       try {
         const { items } = await lists.getRawItems(config.pmdbKey, source);
         const types = [];
@@ -62,7 +65,8 @@ async function buildManifest(config) {
       catalogs.push({
         id: catalogIdFor(c.id, type),
         type,
-        name: catalogDisplayName(c.name, type)
+        name: catalogDisplayName(c.name, type),
+        extra: [{ name: 'skip' }]
       });
     }
   }
@@ -140,7 +144,8 @@ function toMetaPreview(meta, extra = {}) {
 const MAX_CATALOG_ITEMS = 80;
 const CATALOG_DEADLINE_MS = 3000;
 
-async function getCatalog(config, requestedId) {
+async function getCatalog(config, requestedId, opts = {}) {
+  const skip = Math.max(0, Number(opts.skip) || 0);
   const resolved = resolveCatalog(config, requestedId);
   if (!resolved) return { metas: [] };
 
@@ -150,10 +155,10 @@ async function getCatalog(config, requestedId) {
   const source = lists.sourceFromCatalogId(catalogConfig.id);
   if (!source) return { metas: [] };
 
-  const { items: allItems } = await lists.getRawItems(config.pmdbKey, source);
+  const { items: allItems } = await lists.getRawItems(config.pmdbKey, source, { tmdbKey: config.tmdbKey });
   const rawItems = allItems
     .filter((i) => i.media_type === mediaTypeFilter)
-    .slice(0, MAX_CATALOG_ITEMS);
+    .slice(skip, skip + MAX_CATALOG_ITEMS);
   if (rawItems.length === 0) return { metas: [] };
 
   const metas = await tmdb.getMetaBatch(

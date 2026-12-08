@@ -618,7 +618,7 @@
     <footer class="page-footer">
       <a href="https://github.com/WinterSU-V/Synchronous-PublicMetaDB" target="_blank" rel="noopener">View source on GitHub</a>
       <a href="https://ko-fi.com/iwintersuv" target="_blank" rel="noopener">Support on Ko-fi</a>
-      <span class="footer-version">v1.4.1</span>
+      <span class="footer-version">v1.5.0</span>
     </footer>
     <p class="tmdb-attribution">
       <img src="/tmdb-logo.svg" alt="TMDB" class="tmdb-logo" />
@@ -722,7 +722,7 @@
     <footer class="page-footer">
       <a href="https://github.com/WinterSU-V/Synchronous-PublicMetaDB" target="_blank" rel="noopener">View source on GitHub</a>
       <a href="https://ko-fi.com/iwintersuv" target="_blank" rel="noopener">Support on Ko-fi</a>
-      <span class="footer-version">v1.4.1</span>
+      <span class="footer-version">v1.5.0</span>
     </footer>
     <p class="tmdb-attribution">
      <img src="/tmdb-logo.svg" alt="TMDB" class="tmdb-logo" />
@@ -1057,6 +1057,8 @@ async function attemptLogin(importedCatalogs) {
     const freshItems = [
       { id: 'continue-watching', name: 'Continue Watching', checked: true },
       { id: 'watchlist', name: 'Watchlist', checked: true },
+      { id: 'currently-watching', name: 'Currently Watching', checked: false },
+      { id: 'completed', name: 'Completed', checked: false },
       ...customLists.map(l => ({ id: `list:${l.id}`, name: l.name, listId: l.id, checked: false }))
     ];
     items = importedCatalogs ? mergeCatalogs(importedCatalogs, freshItems) : freshItems;

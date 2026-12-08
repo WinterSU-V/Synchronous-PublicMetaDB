@@ -65,7 +65,7 @@ app.post('/api/preview', async (req, res) => {
   if (!source) return res.status(400).json({ error: 'Unrecognized sourceId' });
 
   try {
-    const { items: rawItems, total } = await lists.getRawItems(pmdbKey, source);
+    const { items: rawItems, total } = await lists.getRawItems(pmdbKey, source, { tmdbKey });
     const effectiveLimit = typeof limit === 'number' ? Math.min(limit, 100) : 100;
     const capped = rawItems.slice(0, effectiveLimit);
 
@@ -138,6 +138,18 @@ app.get('/:config/manifest.json', requireConfig, async (req, res) => {
   } catch (e) {
     console.error(e);
     res.status(500).json({ err: 'Failed to build manifest' });
+  }
+});
+
+// Stremio asks for the next page of a catalog as .../skip=<n>.json (any other extra is ignored).
+app.get('/:config/catalog/:type/:id/:extra.json', requireConfig, async (req, res) => {
+  try {
+    const extra = new URLSearchParams(req.params.extra || '');
+    const result = await getCatalog(req.pmdbConfig, req.params.id, { skip: Number(extra.get('skip')) || 0 });
+    res.json(result);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ metas: [] });
   }
 });
 
