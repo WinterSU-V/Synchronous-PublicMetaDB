@@ -1,8 +1,8 @@
 // Watch-state sync -> PublicMetaDB.
 //
-// Two signals, in order of preference:
+// Signals, in order of preference:
 //
-//  1. Player events (recent Stremio builds). An addon that declares a `player`
+//  1. Player events (recent Stremio and Nuvio builds). An addon that declares a `player`
 //     resource is sent  GET /:config/player/:type/:id/action=start|pause|stop
 //     &currentTime=<ms>&duration=<ms>.json  as you play. Observed behaviour:
 //       - `start` fires on first play, on un-pause AND after every seek;
@@ -15,17 +15,33 @@
 //     at >= 80% (dragging the seek bar to the end) never marks anything.
 //
 //  2. Subtitles requests (any app). Apps ask for subtitles as playback loads,
-//     so for apps that send no player events (e.g. Nuvio) a title is marked
-//     watched when playback STARTS. This only fires if no player event for the
-//     same title arrives within a short grace window - and never at all once
-//     this install has been seen sending player events from the same app
-//     (matched by User-Agent). Autoplayed next episodes can go a while before
-//     their first player event, so the window alone isn't enough.
+//     so for apps that send no player events (older versions, or installs wrapped by an aggregator such as AIOStreams) a title
+//     is marked watched when playback STARTS. This only fires if no player
+//     event for the same title arrives within a short grace window - and never
+//     at all once this install has been seen sending player events from the
+//     same app (matched by User-Agent). Autoplayed next episodes can go a while
+//     before their first player event, so the window alone isn't enough.
 //
-// Per install: both resources are declared only when `scrobble.enabled` is in
-// the config token. Only IMDb ("tt...") and TMDB ("tmdb:...") ids are used.
-// Everything runs in the background after the app has been answered.
-// The server keeps no database: throttles and cooldowns are in-process.
+//  3. Library events (optional, `scrobble.library`). With a `library` resource
+//     declared, Stremio sends  GET /:config/library/:type/:id/action=<a>[&videoId=<id>].json
+//     when you add/remove a title or mark things watched BY HAND. Observed:
+//       movie                 action=watched | unwatched            (no other parameter)
+//       single episode        action=watched | unwatched & videoId=tt123:1:2
+//       season / whole show   action=watched with NO videoId
+//       libraryAdd / libraryRemove carry nothing else.
+//     Recorded: `watched` for a movie, for a single episode, and for a season /
+//     whole-show mark on a SINGLE-SEASON show. The event does not say which season,
+//     so it is only unambiguous when TMDB lists exactly one regular season (season 0,
+//     specials, is ignored); every episode of it that has aired is then marked, one
+//     request each (PMDB has no batch endpoint for watched marks). Marks on
+//     multi-season shows are skipped. `unwatched` is never synced: it would mean
+//     deleting history in PMDB.
+//
+// Per install: `subtitles` and `player` are declared only when `scrobble.enabled`
+// is in the config token, and `library` only when `scrobble.library` is too.
+// Only IMDb ("tt...") and TMDB ("tmdb:...") ids are used. Everything runs in the
+// background after the app has been answered. The server keeps no database:
+// throttles and cooldowns are in-process.
 // SCROBBLE_DRY_RUN=1 does the real lookups but writes nothing to PMDB.
 
 const crypto = require('crypto');
@@ -34,22 +50,27 @@ const TMDB_FIND = 'https://api.themoviedb.org/3/find';
 const PMDB_API = 'https://publicmetadb.com/api/external';
 const PMDB_WATCHED = `${PMDB_API}/watched`; // POST ?dedupe=true
 const PMDB_RESUME = `${PMDB_API}/resume`;   // POST
+const TMDB_TV = 'https://api.themoviedb.org/3/tv';
 
 const COMPLETE = 0.8;  // same rule as PMDB: >= 80% is completed
 const MIN_SAVE = 0.02; // PMDB ignores progress under 2%
 const WATCHED_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const MAP_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_REMEMBERED = 5000;
+const MAX_SEASON_BULK = 150;     // refuse to bulk-mark more aired episodes than this in one go
+const SEASON_CONCURRENCY = 3;    // season marks send one request per episode: keep it gentle
 
 const settings = {
   graceMs: 15000,       // how long a subtitles request waits for player events
   retryDelayMs: 400,    // base delay between TMDB lookup retries
-  throttle: { start: 15000, pause: 5000, stop: 0 } // min gap between progress saves per item
+  throttle: { start: 15000, pause: 5000, stop: 0 }, // min gap between progress saves per item
+  today: () => new Date().toISOString().slice(0, 10)  // YYYY-MM-DD (UTC); a setting so tests can fix it
 };
 
 const RESOURCES = ['subtitles', 'player'].map((name) => ({
   name, types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb:']
 }));
+const LIBRARY_RESOURCE = { name: 'library', types: ['movie', 'series'], idPrefixes: ['tt', 'tmdb:'] };
 
 const idCache = new Map();    // "movie:tt123" -> { tmdbId, expires }
 const recent = new Map();     // watched-mark cooldowns
@@ -60,6 +81,7 @@ const playerClients = new Map(); // "install|app" -> last player event: apps kno
 const CLIENT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 const enabledFor = (config) => !!(config && config.scrobble && config.scrobble.enabled);
+const libraryOn = (config) => enabledFor(config) && config.scrobble.library === true;
 const dryRun = () => process.env.SCROBBLE_DRY_RUN === '1';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -80,7 +102,8 @@ function decorateManifest(manifest, config) {
   if (!manifest || !enabledFor(config)) return manifest;
   const resources = Array.isArray(manifest.resources) ? manifest.resources : [];
   const have = new Set(resources.map((r) => (typeof r === 'string' ? r : r && r.name)));
-  manifest.resources = [...resources, ...RESOURCES.filter((r) => !have.has(r.name))];
+  const want = libraryOn(config) ? [...RESOURCES, LIBRARY_RESOURCE] : RESOURCES;
+  manifest.resources = [...resources, ...want.filter((r) => !have.has(r.name))];
   return manifest;
 }
 
@@ -235,6 +258,77 @@ async function processPlayer(config, type, rawId, extra) {
   await saveResume(config, ident, pos, dur, pct);
 }
 
+// Generic TMDB v3 /tv GET with the same retry rules as resolveTmdb. Errors never contain the URL (it carries the key).
+async function tmdbGet(path, tmdbKey) {
+  const url = `${TMDB_TV}${path}?api_key=${encodeURIComponent(tmdbKey)}`;
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await sleep(settings.retryDelayMs * 3 ** (attempt - 1));
+    let res;
+    try { res = await fetchWithTimeout(url, {}, 6000); } catch (e) { lastErr = e; continue; }
+    if (res.status === 429 || res.status >= 500) { lastErr = new Error(`TMDB request failed (status ${res.status})`); continue; }
+    if (!res.ok) throw new Error(`TMDB request failed (status ${res.status})`);
+    return res.json();
+  }
+  throw lastErr;
+}
+
+// A season or whole-show mark names no season (see the header), so it is only unambiguous when
+// TMDB lists exactly one regular season: then every aired episode of it is marked.
+async function markSingleSeason(config, rawId) {
+  const parts = String(rawId).split(':');
+  let tmdbId = null; let imdbId = null;
+  if (parts[0] === 'tmdb' && parts.length === 2 && /^\d{1,9}$/.test(parts[1]) && Number(parts[1]) > 0) tmdbId = Number(parts[1]);
+  else if (parts.length === 1 && /^tt\d{6,10}$/.test(parts[0])) imdbId = parts[0];
+  else return log(`skipped watched mark for ${clean(rawId, 60)} (not an IMDb/TMDB show id)`);
+
+  tmdbId = tmdbId || await resolveTmdb(imdbId, 'tv', config.tmdbKey);
+  const show = imdbId || `tmdb:${tmdbId}`;
+  if (!tmdbId) return log(`no TMDB match for ${show}`);
+
+  const info = await tmdbGet(`/${tmdbId}`, config.tmdbKey);
+  const regular = (info.seasons || []).filter((s) => s.season_number > 0);
+  if (regular.length !== 1) {
+    return log(`skipped season mark on ${show}: TMDB lists ${regular.length} seasons and the app does not say which one you marked (only single-season shows can be synced)`);
+  }
+  const season = regular[0].season_number;
+  const detail = await tmdbGet(`/${tmdbId}/season/${season}`, config.tmdbKey);
+  const today = settings.today();
+  const aired = (detail.episodes || []).filter((e) => e.episode_number >= 1 && e.air_date && e.air_date <= today);
+  if (aired.length === 0) return log(`season mark on ${show}: no aired episodes to mark`);
+  if (aired.length > MAX_SEASON_BULK) {
+    return log(`skipped season mark on ${show}: ${aired.length} aired episodes is more than the ${MAX_SEASON_BULK} that are marked in one go`);
+  }
+
+  let done = 0; let failed = 0; let next = 0;
+  async function worker() {
+    while (next < aired.length) {
+      const e = aired[next++];
+      const ident = { mediaType: 'tv', tmdbId, season, episode: e.episode_number, label: `tv ${show} S${season}E${e.episode_number}` };
+      try { if (await markWatched(config, ident, 'season marked watched in Stremio (single-season show)')) done++; } catch (err) { failed++; }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(SEASON_CONCURRENCY, aired.length) }, worker));
+  log(`season mark on ${show} (season ${season}): ${done} of ${aired.length} aired episode(s) marked` + (failed ? `, ${failed} failed` : ''));
+}
+
+// Manual marks from the app's library events (see the header).
+async function processLibrary(config, type, rawId, extra) {
+  const q = new URLSearchParams(String(extra == null ? '' : extra));
+  const action = q.get('action');
+  if (action === 'unwatched') return log(`ignored unwatched for ${clean(q.get('videoId') || rawId, 60)} (un-marking is not synced)`);
+  if (action !== 'watched') return; // libraryAdd / libraryRemove / anything new
+  let target = rawId;
+  if (type === 'series') {
+    const videoId = q.get('videoId');
+    if (!videoId) return markSingleSeason(config, rawId); // season / whole-show mark: only unambiguous for single-season shows
+    if (!String(videoId).startsWith(`${rawId}:`)) return log(`ignored watched mark: ${clean(videoId, 60)} does not belong to ${clean(rawId, 60)}`);
+    target = videoId;
+  }
+  const ident = await identify(config, type, target);
+  if (ident) await markWatched(config, ident, 'marked watched in Stremio');
+}
+
 // Legacy / fallback: mark watched when playback starts.
 async function record(config, type, rawId, reason = 'playback started') {
   const ident = await identify(config, type, rawId);
@@ -251,6 +345,17 @@ function handlePlayer(req, res) {
   setBounded(playerSeen, sk, Date.now()); // synchronously, so a waiting subtitles fallback stands down
   setBounded(playerClients, clientKey(config, req), Date.now());
   enqueue(sk, () => processPlayer(config, type, id, extra)).catch((e) => {
+    log(`failed for ${clean(type, 12)} ${clean(id, 60)}: ${clean(e && e.message, 120)}`);
+  });
+}
+
+// GET /:config/library/:type/:id[/:extra].json (after requireConfig)
+function handleLibrary(req, res) {
+  res.json({});
+  const config = req.pmdbConfig;
+  if (!libraryOn(config)) return;
+  const { type, id, extra } = req.params;
+  enqueue(`lib|${sessionKey(config, type, id)}`, () => processLibrary(config, type, id, extra)).catch((e) => {
     log(`failed for ${clean(type, 12)} ${clean(id, 60)}: ${clean(e && e.message, 120)}`);
   });
 }
@@ -276,9 +381,9 @@ function handleSubtitles(req, res) {
 }
 
 module.exports = {
-  decorateManifest, handlePlayer, handleSubtitles,
+  decorateManifest, handlePlayer, handleSubtitles, handleLibrary,
   _internal: {
-    parseVideoId, record, processPlayer, enabledFor, settings,
+    parseVideoId, record, processPlayer, processLibrary, markSingleSeason, enabledFor, libraryOn, settings,
     reset() { [idCache, recent, lastResume, playerSeen, tails, playerClients].forEach((m) => m.clear()); },
     sizes: () => ({ recent: recent.size, lastResume: lastResume.size, playerSeen: playerSeen.size, clients: playerClients.size, ids: idCache.size }),
     async idle() { while (tails.size) await Promise.all([...tails.values()].map((pr) => pr.catch(() => {}))); }
